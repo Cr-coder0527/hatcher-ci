@@ -1,0 +1,27 @@
+[Unit]
+Description=Hatcher CI independent public repository checks
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=/run/docker.sock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hatcher-ci run
+WorkingDirectory=/var/lib/hatcher-ci
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/hatcher-ci /var/lib/hatcher-ci-outbox
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+MemoryMax=384M
+TasksMax=80
+TimeoutStartSec=1h
+Nice=10

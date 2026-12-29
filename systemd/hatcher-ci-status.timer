@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry unconfirmed Hatcher CI commit statuses
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+Unit=hatcher-ci-status.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,216 @@
+#!/usr/bin/python3 -I
+"""Small, sequential CI controller. Only the offline container executes project code."""
+import argparse, datetime, fcntl, hashlib, json, os, re, resource, secrets, subprocess, sys, tempfile
+from pathlib import Path
+
+
+OWNER_FILE=Path('/etc/hatcher-ci/owner')
+def owner():
+    name=OWNER_FILE.read_text().strip()
+    if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9-]{0,38}',name):
+        raise ValueError('Invalid GitHub owner')
+    return name
+
+CONFIG=Path('/etc/hatcher-ci/projects')
+STATE=Path('/var/lib/hatcher-ci')
+IMAGE='node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
+DOCKER='/usr/bin/docker'
+ENV={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8','DOCKER_HOST':'unix:///run/docker.sock'}
+FLAGS=['--rm','--pull=never','--init','--user=65534:65534','--read-only','--cap-drop=ALL',
+       '--security-opt=no-new-privileges','--cpus=1','--memory=768m','--memory-swap=768m',
+       '--pids-limit=96','--ulimit=nofile=1024:1024','--log-driver=none',
+       '--tmpfs=/tmp:rw,nodev,nosuid,noexec,size=256m,mode=1777','--shm-size=16m',
+       '--workdir=/tmp','--env=HOME=/tmp','--env=CI=true','--env=GIT_TERMINAL_PROMPT=0']
+FETCH="""git init -q repo
+cd repo
+git fetch -q --depth=1 --no-tags "$1" "$2"
+test "$(git rev-parse FETCH_HEAD)" = "$3"
+git update-ref refs/heads/ci-source "$3"
+tar -cf - .git"""
+TEST="""mkdir repo
+cd repo
+tar -xf -
+git checkout -q --detach "$1"
+test "$(git rev-parse HEAD)" = "$1"
+exec /bin/bash -euo pipefail -c "$2" """
+PROBE="""test "$(id -u)" = 65534
+test ! -e /var/run/docker.sock
+test ! -w /usr/local/bin
+test "$(ls /sys/class/net)" = lo
+test "$(awk '/^CapEff:/{print $2}' /proc/self/status)" = 0000000000000000
+test "$(awk '/^NoNewPrivs:/{print $2}' /proc/self/status)" = 1
+test "$(awk '$2=="/"{print substr($4,1,2)}' /proc/mounts)" = ro
+printf 'uid=%s network=%s root=ro caps=0 no_new_privs=1 node=%s\\n' "$(id -u)" "$(ls /sys/class/net)" "$(node -v)"
+for x in memory.max pids.max cpu.max; do echo "$x $(cat /sys/fs/cgroup/$x)"; done"""
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+
+def check_name(value):
+    if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}',value):
+        raise ValueError('Use a simple public repository name')
+    return value
+
+def validate(data):
+    branch=data['branch']
+    if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_./-]{0,119}',branch) or '..' in branch or branch.endswith('/'):
+        raise ValueError('Invalid branch')
+    if not data['test'].strip() or len(data['test'])>2048:
+        raise ValueError('Provide a short test command')
+    return data
+
+def write(file,text):
+    with tempfile.NamedTemporaryFile('w',dir=file.parent,delete=False) as t:
+        t.write(text)
+    os.replace(t.name,file)
+
+def read(file):
+    return json.loads(file.read_text()) if file.exists() else {}
+
+def save(file,record):
+    write(file,json.dumps(record,indent=2,sort_keys=True)+'\n')
+
+def run_box(phase,script,args=(),input_file=None,output_file=None,timeout=60):
+    network='none' if phase in ('test','probe') else 'bridge'
+    name='hatcher-ci-'+phase+'-'+secrets.token_hex(10)
+    cmd=[DOCKER,'run','--name='+name,'--label=hatcherlabs.ci=ephemeral','--network='+network,*FLAGS]
+    if input_file is not None:
+        cmd.append('-i')
+        input_file.seek(0)
+    cmd.extend([IMAGE,'/bin/bash','-euo','pipefail','-c',script,'ci',*args])
+    def bound_output():
+        cap=(96 if output_file is not None else 2)*1024*1024
+        resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap))
+    with tempfile.TemporaryFile() as logs:
+        try:
+            proc=subprocess.run(cmd,stdin=input_file or subprocess.DEVNULL,stdout=output_file or logs,
+                                stderr=logs,env=ENV,timeout=timeout,preexec_fn=bound_output)
+        except (subprocess.TimeoutExpired,KeyboardInterrupt):
+            subprocess.run([DOCKER,'rm','-f',name],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+            raise RuntimeError(phase+' timed out or interrupted')
+        if proc.returncode < 0:
+            subprocess.run([DOCKER,'rm','-f',name],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+        logs.seek(max(0,logs.tell()-65536))
+        text=logs.read(65536).decode('utf-8','replace')
+        text=re.sub(r'[^\x20-\x7e\n\t]','',text)
+        if proc.returncode:
+            raise RuntimeError(f'{phase} exit {proc.returncode}\n{text}')
+        return text
+
+OUTBOX=Path('/var/lib/hatcher-ci-outbox')
+
+def emit(project,sha,state,force=False):
+    # This file contains only public metadata. Never pass the command or test output.
+    if not sha or not re.fullmatch('[0-9a-f]{40}',sha):
+        return
+    try:
+        path=OUTBOX/(check_name(project)+'-'+sha+'.json')
+        if path.exists():
+            last=read(path).get('state')
+            if last==state and not force:
+                return
+            if state=='pending' and last in ('failure','error') and not force:
+                return  # Keep a repeated failure visible without spamming GitHub.
+        with tempfile.NamedTemporaryFile('w',dir=OUTBOX,delete=False) as t:
+            json.dump({'project':project,'sha':sha,'state':state},t)
+            os.fchmod(t.fileno(),0o644)
+        os.replace(t.name,path)
+    except Exception as exc:
+        print('OUTBOX ERROR',project,type(exc).__name__,flush=True)
+
+def check(project,force):
+    config=CONFIG/(project+'.json')
+    receipt=STATE/(project+'.json')
+    logfile=STATE/(project+'.log')
+    previous=read(receipt)
+    record={'checked':now(),'result':'FAIL','sha':None}
+    try:
+        cfg=validate(read(config))
+        ref='refs/heads/'+cfg['branch']
+        url='https://github.com/'+owner()+'/'+project+'.git'
+        rev=run_box('poll','git ls-remote --exit-code "$1" "$2"',(url,ref),timeout=35)
+        sha,remote_ref=rev.strip().split()
+        if not re.fullmatch('[0-9a-f]{40}',sha) or remote_ref!=ref:
+            raise RuntimeError('Invalid remote response')
+        key=hashlib.sha256((url+sha+IMAGE+TEST+json.dumps(cfg,sort_keys=True)).encode()).hexdigest()
+        record.update(sha=sha,key=key,branch=cfg['branch'],image=IMAGE)
+        if not force and previous.get('result')=='PASS' and previous.get('key')==key:
+            previous.update(checked=now(),action='skip')
+            save(receipt,previous)
+            emit(project,sha,'success')
+            print('SKIP',project,sha,'already passed',flush=True)
+            return True
+        emit(project,sha,'pending',force)
+        print('TEST',project,sha,flush=True)
+        with tempfile.TemporaryFile() as archive:
+            run_box('fetch',FETCH,(url,ref,sha),output_file=archive,timeout=90)
+            if not 0<archive.tell()<96*1024*1024:
+                raise RuntimeError('Repository archive outside allowed size')
+            output=run_box('test',TEST,(sha,cfg['test']),input_file=archive,timeout=300)
+        write(logfile,f'{project} {sha}\n'+output)
+        record.update(result='PASS',action='test',tested=now())
+        save(receipt,record)
+        emit(project,sha,'success')
+        print('PASS',project,sha,flush=True)
+        return True
+    except Exception as e:
+        error=str(e)
+        if isinstance(e,subprocess.TimeoutExpired):
+            error='Docker operation timed out'
+        write(logfile,f"{project} {record['sha']}\n{error}\n")
+        record.update(error=error.splitlines()[0][:160] if error else 'Error',action='failed')
+        save(receipt,record)
+        emit(project,record.get('sha'),'failure' if error.startswith('test exit ') else 'error')
+        print('FAIL',project,record['error'],flush=True)
+        return False
+
+def main():
+    if os.getuid()!=0:
+        sys.exit('Run with sudo')
+    os.umask(0o077)
+    p=argparse.ArgumentParser(description=__doc__)
+    commands=p.add_subparsers(dest='command',required=True)
+    add=commands.add_parser('add',help='Register a public repository')
+    add.add_argument('project',type=check_name)
+    add.add_argument('--branch',default='main')
+    add.add_argument('--test',default='npm test')
+    run=commands.add_parser('run',help='Check one project or all registered projects')
+    run.add_argument('project',type=check_name,nargs='?')
+    run.add_argument('--force',action='store_true')
+    commands.add_parser('status')
+    commands.add_parser('probe')
+    commands.add_parser('logs').add_argument('project',type=check_name)
+    args=p.parse_args()
+    if args.command=='probe':
+        print(run_box('probe',PROBE),end='')
+        return
+    if args.command=='logs':
+        print((STATE/(args.project+'.log')).read_text(),end='')
+        return
+    projects=sorted(check_name(x.stem) for x in CONFIG.glob('*.json'))
+    if args.command=='status':
+        for name in projects:
+            r=read(STATE/(name+'.json'))
+            print(name,r.get('result','PENDING'),r.get('sha') or '-',r.get('action','-'),
+                  'checked='+r.get('checked','-'),'passed='+r.get('tested','-'),r.get('error',''))
+        return
+    lock=open(STATE/'lock','a')
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit('A check is already running')
+    if args.command=='add':
+        path=CONFIG/(args.project+'.json')
+        if path.exists():
+            sys.exit('Already registered. Edit '+str(path)+' to change it.')
+        save(path,validate({'branch':args.branch,'test':args.test}))
+        print('Added',args.project,'for the next check')
+        return
+    if args.project and args.project not in projects:
+        sys.exit('Unknown project')
+    results=[check(name,args.force) for name in ([args.project] if args.project else projects)]
+    if not all(results):
+        sys.exit(1)
+
+if __name__=='__main__':
+    main()

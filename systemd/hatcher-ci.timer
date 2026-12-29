@@ -1,0 +1,13 @@
+[Unit]
+Description=Check public GitHub branches every five minutes
+
+[Timer]
+OnActiveSec=20s
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=5s
+RandomizedDelaySec=10s
+Persistent=true
+Unit=hatcher-ci.service
+
+[Install]
+WantedBy=timers.target

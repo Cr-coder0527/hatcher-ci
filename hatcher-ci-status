@@ -1,0 +1,89 @@
+#!/usr/bin/python3 -I
+"""Publish only the root-owned, validated results of Hatcher CI. No checkout or test access."""
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+
+OWNER_FILE=Path('/etc/hatcher-ci/owner')
+def owner():
+    name=OWNER_FILE.read_text().strip()
+    if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9-]{0,38}',name):
+        raise ValueError('Invalid GitHub owner')
+    return name
+
+OUTBOX=Path('/var/lib/hatcher-ci-outbox')
+CACHE=Path('/var/lib/hatcher-ci-published')
+CONTEXT='Hatcher CI / Linux'
+MESSAGES={
+    'pending':'Running isolated Linux tests on Node.js 24',
+    'success':'Linux tests passed on Node.js 24',
+    'failure':'Linux test command failed on Node.js 24',
+    'error':'Hatcher CI could not complete the Linux checks'
+}
+
+def gh(*args):
+    token=(Path(os.environ['CREDENTIALS_DIRECTORY'])/'github-token').read_text().strip()
+    if not token:
+        raise RuntimeError('No publishing credential configured')
+    env={'PATH':'/usr/bin:/bin','GH_TOKEN':token,'GH_PROMPT_DISABLED':'1','GH_NO_UPDATE_NOTIFIER':'1','HOME':'/nonexistent'}
+    p=subprocess.run(['/usr/bin/gh','api','--hostname','github.com',*args],capture_output=True,timeout=20,env=env)
+    if p.returncode:
+        code=re.search(rb'HTTP (\d+)',p.stderr)
+        raise RuntimeError('HTTP '+code[1].decode() if code else 'gh api unavailable')
+    return json.loads(p.stdout)
+
+def publish(path):
+    if path.is_symlink() or path.stat().st_uid!=0 or path.stat().st_mode & 0o022:
+        raise ValueError('invalid owner')
+    data=json.loads(path.read_text())
+    project,sha,state=(data[k] for k in ('project','sha','state'))
+    if (not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}',project)
+        or not re.fullmatch('[a-f0-9]{40}',sha) or state not in MESSAGES
+        or path.name!=project+'-'+sha+'.json'):
+        raise ValueError('invalid public result')
+    if state=='pending' and time.time()-path.stat().st_mtime>600:
+        state='error'
+    stamp=CACHE/path.name
+    if stamp.exists() and stamp.read_text()==state:
+        return
+    base=f'repos/{owner()}/{project}'
+    def current():
+        r=gh(f'{base}/commits/{sha}/status?per_page=100')
+        if r['sha']!=sha:
+            raise ValueError('unexpected commit')
+        return next((s for s in r['statuses'] if s['context'].lower()==CONTEXT.lower()),{})
+    def matches(s):
+        return s.get('state')==state and s.get('description')==MESSAGES[state]
+    found=current()
+    if not matches(found):
+        if json.loads(path.read_text())!=data:
+            return
+        stamp.write_text('unconfirmed')
+        response=gh('--method','POST',f'{base}/statuses/{sha}','-f','context='+CONTEXT,
+                    '-f','state='+state,'-f','description='+MESSAGES[state])
+        if not matches(response) or response.get('context')!=CONTEXT:
+            raise RuntimeError('unexpected status response')
+        for delay in (0,1,2,4):
+            time.sleep(delay)
+            if matches(current()):
+                break
+        else:
+            raise RuntimeError('unconfirmed publication')
+    stamp.write_text(state)
+    print('CONFIRMED',project,sha,state,flush=True)
+
+def main():
+    failed=False
+    for path in sorted(OUTBOX.glob('*.json')):
+        try:
+            before=path.stat().st_ino
+            publish(path)
+            if path.stat().st_ino!=before:
+                publish(path)
+        except Exception as exc:
+            print('RETRY',path.name,str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__,flush=True)
+            failed=True
+    return int(failed)
+
+if __name__=='__main__':
+    sys.exit(main())
