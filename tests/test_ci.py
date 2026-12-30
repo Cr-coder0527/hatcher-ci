@@ -1,4 +1,5 @@
 import json, os, runpy, tempfile, unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -96,6 +97,16 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.p['main'](),0)
         self.assertEqual([s['state'] for s in sent],['pending','success'])
         self.assertTrue(all(set(s)=={'context','description','state'} for s in sent))
+
+    def test_badge_accessible_name_and_visible_result_match_each_state(self):
+        for state in ("PASS", "FAIL", "PENDING"):
+            with self.subTest(state=state):
+                svg=ET.fromstring(self.c["badge"](state))
+                self.assertEqual(svg.tag,"{http://www.w3.org/2000/svg}svg")
+                self.assertEqual(svg.get("role"),"img")
+                self.assertEqual(svg.get("aria-label"),f"Hatcher CI {state}")
+                labels=[node.text for node in svg.findall(".//{http://www.w3.org/2000/svg}text")]
+                self.assertIn(state,labels)
 
     def test_dashboard_and_retention(self):
         self.c["check"]("docs",False)
