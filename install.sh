@@ -25,6 +25,7 @@ install -d -m700 /etc/hatcher-ci/projects /var/lib/hatcher-ci
 printf '%s\n' "$owner" > /etc/hatcher-ci/owner
 chmod 644 /etc/hatcher-ci/owner
 install -Dm755 hatcher-ci /usr/local/sbin/hatcher-ci
+install -Dm755 hatcher-ci-notify /usr/local/lib/hatcher-ci-notify
 install -Dm755 hatcher-ci-status /usr/local/lib/hatcher-ci-status
 install -m644 systemd/hatcher-ci* /etc/systemd/system/
 for repo in "$@"; do /usr/local/sbin/hatcher-ci add "$repo"; done

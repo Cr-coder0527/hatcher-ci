@@ -1,0 +1,30 @@
+[Unit]
+Description=Optional Telegram alerts for failed public checks
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=telegram-token:/etc/hatcher-ci/telegram-token
+LoadCredential=telegram-chat:/etc/hatcher-ci/telegram-chat
+ExecStart=/usr/local/lib/hatcher-ci-notify
+StateDirectory=hatcher-ci-notify
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/hatcher-ci-outbox
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/var/lib/docker -/var/lib/hatcher-ci
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=192M
+TasksMax=48
+TimeoutStartSec=3min

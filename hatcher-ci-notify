@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Optional notifier. Reads public status records only, never repository output."""
+import json
+import os
+import re
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+OUTBOX=Path("/var/lib/hatcher-ci-outbox")
+CACHE=Path("/var/lib/hatcher-ci-notify")
+
+def send(text):
+    directory=Path(os.environ["CREDENTIALS_DIRECTORY"])
+    token=(directory/"telegram-token").read_text().strip()
+    chat=(directory/"telegram-chat").read_text().strip()
+    if not re.fullmatch(r"\d+:[\w-]+",token) or not re.fullmatch(r"-?\d+",chat):
+        raise ValueError("Invalid Telegram configuration")
+    payload=urllib.parse.urlencode(dict(chat_id=chat,text=text)).encode()
+    opener=urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+    url="https://api.telegram.org/bot"+token+"/sendMessage"
+    with opener.open(url,payload,timeout=12) as res:
+        if not json.load(res).get("ok"):
+            raise RuntimeError("Not confirmed")
+
+def notify(path,dispatch=send):
+    data=json.loads(path.read_text())
+    project,sha,state=(data[k] for k in ("project","sha","state"))
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}",project) or not re.fullmatch("[0-9a-f]{40}",sha):
+        raise ValueError("Invalid metadata")
+    stamp=CACHE/path.name
+    if state=="success":
+        stamp.unlink(missing_ok=True)
+    if state in ("failure","error") and not stamp.exists():
+        dispatch(f"Hatcher CI · {project} · {sha[:12]} · {state}")
+        stamp.write_text(state)
+
+if __name__=="__main__":
+    failed=False
+    for path in OUTBOX.glob("*.json"):
+        try:
+            notify(path)
+        except Exception:
+            failed=True
+    if failed:
+        raise SystemExit("Some alerts remain unconfirmed")

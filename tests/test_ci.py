@@ -96,3 +96,65 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.p['main'](),0)
         self.assertEqual([s['state'] for s in sent],['pending','success'])
         self.assertTrue(all(set(s)=={'context','description','state'} for s in sent))
+
+    def test_dashboard_and_retention(self):
+        self.c["check"]("docs",False)
+        site=self.root/"web"
+        self.c["dashboard"](site,["docs"])
+        self.assertIn("PASS",(site/"docs.svg").read_text())
+        page=(site/"index.html").read_text()
+        self.assertIn(SHA,page)
+        self.assertNotIn("private test output",page)
+        file=next(self.c["OUTBOX"].glob("*.json"))
+        os.utime(file,(1,1))
+        cache=self.p["CACHE"]
+        self.c["prune"](cache)
+        self.assertTrue(file.exists())
+        (cache/file.name).write_text("unconfirmed")
+        self.c["prune"](cache)
+        self.assertTrue(file.exists())
+        (cache/file.name).write_text("success")
+        self.c["prune"](cache)
+        self.assertFalse(file.exists())
+
+    def test_pr_gate_exact_sha_and_isolation(self):
+        cfg={"branch":"main","test":"npm test","pull_requests":"reviewed"}
+        self.config.write_text(json.dumps(cfg))
+        self.c["list_pulls"]=lambda *args:[[4,SHA,"outside/docs"]]
+        check=self.c["check_pulls"]
+        self.assertTrue(check("docs",cfg,True))
+        self.assertFalse(self.phases)
+        (self.c["CONFIG"]/"docs-pr-4.approved").write_text(SHA)
+        original=self.c["run_box"]
+        def box(phase,script,args,**kw):
+            if phase=="poll":
+                return SHA+"\trefs/pull/4/head\n"
+            return original(phase,script,args,**kw)
+        self.c["run_box"]=box
+        self.assertTrue(check("docs",cfg,True))
+        self.assertEqual(self.phases,["fetch","test"])
+        self.assertFalse((self.c["STATE"]/"docs.json").exists())
+        self.c["run_box"]=lambda *a,**kw:"a"*40+"\trefs/pull/4/head\n"
+        self.assertFalse(check("docs",cfg,True))
+        self.assertEqual(self.phases,["fetch","test"])
+
+    def test_yaml_subset(self):
+        load=self.c["load_config"]
+        self.assertEqual(load(Path(".hatcher-ci.yml"))["pull_requests"],"reviewed")
+        self.config.write_text("branch: main\ntest: exit 0\ntest: ignored\n")
+        with self.assertRaises(ValueError):
+            load(self.config)
+
+    def test_alert_is_opt_in_and_deduplicated(self):
+        notify=runpy.run_path("hatcher-ci-notify")["notify"]
+        notify.__globals__["CACHE"]=self.p["CACHE"]
+        path=self.root/"docs.json"
+        path.write_text(json.dumps(dict(project="docs",sha=SHA,state="failure",output="sensitive")))
+        messages=[]
+        notify(path,messages.append)
+        notify(path,messages.append)
+        self.assertEqual(len(messages),1)
+        self.assertNotIn("sensitive",messages[0])
+
+if __name__=="__main__":
+    unittest.main()

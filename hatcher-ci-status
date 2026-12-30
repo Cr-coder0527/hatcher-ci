@@ -83,6 +83,10 @@ def main():
         except Exception as exc:
             print('RETRY',path.name,str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__,flush=True)
             failed=True
+    for stamp in CACHE.glob('*.json'):
+        if (time.time()-stamp.stat().st_mtime>31*86400 and
+                not (OUTBOX/stamp.name).exists() and stamp.read_text() in MESSAGES):
+            stamp.unlink()
     return int(failed)
 
 if __name__=='__main__':

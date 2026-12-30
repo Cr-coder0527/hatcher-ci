@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for failed Hatcher CI runs
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=5min
+AccuracySec=5s
+Unit=hatcher-ci-notify.service
+
+[Install]
+WantedBy=timers.target

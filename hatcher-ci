@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Small, sequential CI controller. Only the offline container executes project code."""
+import time
 import argparse, datetime, fcntl, hashlib, json, os, re, resource, secrets, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -52,6 +53,8 @@ def check_name(value):
     return value
 
 def validate(data):
+    if data.get("pull_requests","off") not in ("off","reviewed","all"):
+        raise ValueError("Invalid pull_requests mode")
     branch=data['branch']
     if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_./-]{0,119}',branch) or '..' in branch or branch.endswith('/'):
         raise ValueError('Invalid branch')
@@ -118,22 +121,179 @@ def emit(project,sha,state,force=False):
     except Exception as exc:
         print('OUTBOX ERROR',project,type(exc).__name__,flush=True)
 
-def check(project,force):
+
+def load_config(path):
+    """Fixed scalar YAML subset or JSON. Only read an operator-reviewed file."""
+    text=path.read_text(encoding="utf-8")
+    if text.lstrip().startswith("{"):
+        values=json.loads(text)
+    else:
+        values={}
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            key,sep,value=line.partition(":")
+            if not sep or key in values or not value.strip():
+                raise ValueError("Use unique scalar fields")
+            value=value.strip()
+            values[key]=json.loads(value) if value.startswith('"') else value
+    if not isinstance(values,dict) or set(values)-{"branch","test","pull_requests"}:
+        raise ValueError("Unknown configuration field")
+    return validate(values)
+
+
+def record_run(project,record,pr=None):
+    if not record.get("sha"):
+        return
+    path=STATE/"runs"/"history.json"
+    path.parent.mkdir(exist_ok=True)
+    runs=read(path).get("runs",[])
+    runs.insert(0,dict(project=project,sha=record["sha"],result=record["result"],
+                       time=now(),pr=pr))
+    # Results for delivery live in the independent outbox, never in this history.
+    save(path,{"runs":runs[:500]})
+
+
+def badge(result):
+    color={"PASS":"#177654","FAIL":"#b63338","PENDING":"#576574"}[result]
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="154" height="22" role="img" aria-label="Hatcher CI {result}">'
+            '<rect width="154" height="22" rx="4" fill="#243449"/>'
+            f'<path fill="{color}" d="M92 0h62v22H92z"/>'
+            '<g fill="white" text-anchor="middle" font-family="Verdana,sans-serif" font-size="11">'
+            f'<text x="46" y="15">Hatcher CI</text><text x="123" y="15">{result}</text></g></svg>')
+
+
+def dashboard(dest,projects):
+    import html
+    dest.mkdir(parents=True,exist_ok=True)
+    owner_name=owner()
+    def output(name,body):
+        write(dest/name,body)
+        os.chmod(dest/name,0o644)
+    def link(project,sha):
+        if not re.fullmatch("[a-f0-9]{40}",sha or ""):
+            return "—"
+        return f'<a href="https://github.com/{owner_name}/{project}/commit/{sha}">{sha[:9]}</a>'
+    cards=[]
+    for project in sorted(set(projects)):
+        check_name(project)
+        receipt=read(STATE/(project+".json"))
+        status=receipt.get("result","PENDING")
+        output(project+".svg",badge(status))
+        cards.append(f'<section><h2>{project}</h2><img src="{project}.svg" alt="{status}"> {link(project,receipt.get("sha"))}</section>')
+    rows=[]
+    for run in read(STATE/"runs"/"history.json").get("runs",[]):
+        project=run["project"]
+        if project not in projects:
+            continue
+        label="PR #"+str(int(run["pr"])) if run.get("pr") else "Branch"
+        state=html.escape(run["result"])
+        date=html.escape(run["time"][:19].replace("T"," "))
+        rows.append(f'<tr><td>{date}</td><td>{project}</td><td>{label}</td><td>{link(project,run["sha"])}</td><td class="{state}">{state}</td></tr>')
+    output("index.html",f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Hatcher CI · {owner_name}</title>
+<style>body{{font:16px/1.5 system-ui;background:#f4f7f8;color:#142c39;margin:4vh auto;padding:0 4%;max-width:1060px}}
+h1{{font-size:clamp(34px,6vw,62px);letter-spacing:-.05em;margin:.2em 0}}h2{{font-size:20px;margin-top:0}}a{{color:#126759}}
+main{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin:32px 0}}
+section,div{{background:white;border:1px solid #d5e0e2;border-radius:12px;padding:20px;overflow:auto}}
+img{{vertical-align:middle;display:block;margin-bottom:12px}}table{{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}}
+td,th{{padding:10px;border-bottom:1px solid #e4ebed;font-variant-numeric:tabular-nums}}.PASS{{color:#126759}}.FAIL{{color:#ac222c}}</style>
+<header><strong>{owner_name} / Linux</strong><h1>Hatcher CI</h1>Latest branch checks · Updated {now()[:19].replace("T"," ")} UTC</header>
+<main>{''.join(cards)}</main><h2>Run history</h2><div tabindex="0" role="region" aria-label="Recent runs">
+<table><thead><tr><th>Finished (UTC)</th><th>Project</th><th>Source</th><th>Commit</th><th>Result</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div><p>Only completed attempts are listed. A pass applies to the linked commit.</p></html>""")
+
+
+def list_pulls(project,branch):
+    # This container only requests public metadata. No git checkout, credentials or mounts.
+    script="""node - "$1" "$2" <<'NODE'
+const [name,branch]=process.argv.slice(2);
+fetch('https://api.github.com/repos/'+name+'/pulls?state=open&per_page=50&sort=updated&direction=desc&base='+encodeURIComponent(branch),
+ {redirect:'error',signal:AbortSignal.timeout(15000),headers:{'User-Agent':'Hatcher-CI'}})
+.then(async r=>{
+ if(!r.ok)throw Error('GitHub '+r.status);
+ console.log(JSON.stringify((await r.json()).map(p=>[p.number,p.head.sha,p.head.repo?.full_name])));
+}).catch(()=>process.exitCode=1);
+NODE"""
+    url=f"https://github.com/{owner()}/{project}.git"
+    refs=run_box("poll",'git ls-remote "$1" "refs/pull/*/head"',(url,),timeout=35)
+    if not refs.strip():
+        return []
+    return json.loads(run_box("poll",script,(owner()+"/"+project,branch),timeout=30))
+
+
+def check_pulls(project,cfg,force=False):
+    mode=cfg.get("pull_requests","off")
+    if mode=="off":
+        return True
+    folder=STATE/"pulls"
+    folder.mkdir(exist_ok=True)
+    poll=folder/(project+".json")
+    if not force and poll.exists() and time.time()-poll.stat().st_mtime<1200:
+        return True
+    pulls=list_pulls(project,cfg["branch"])
+    results=[]
+    for n,sha,source in pulls:
+        if type(n)!=int or not 1<=n<=999999999 or not re.fullmatch("[0-9a-f]{40}",sha):
+            raise ValueError("Invalid pull metadata")
+        if mode!="all" and source!=owner()+"/"+project:
+            approval=CONFIG/(project+"-pr-"+str(n)+".approved")
+            if not approval.exists() or approval.read_text().strip()!=sha:
+                print("REVIEW",project,n,sha,flush=True)
+                continue
+        receipt=folder/(project+"-"+str(n)+".json")
+        previous=read(receipt)
+        if not force and previous.get("sha")==sha and previous.get("result")=="PASS" and previous.get("policy")==hashlib.sha256((IMAGE+TEST+json.dumps(cfg,sort_keys=True)).encode()).hexdigest():
+            continue
+        results.append(check(project,force,n,sha))
+        if len(results)>=3:
+            break
+    save(poll,{"checked":now()})
+    return all(results)
+
+def prune(cache=Path('/var/lib/hatcher-ci-published')):
+    # Keep every unconfirmed or pending outbox record, including stale failures.
+    cutoff=time.time()-30*86400
+    for file in OUTBOX.glob("*.json"):
+        if file.stat().st_mtime>=cutoff:
+            continue
+        ack=cache/file.name
+        if not ack.is_file() or ack.is_symlink() or ack.stat().st_size>32:
+            continue
+        state=read(file).get("state")
+        try:
+            with os.fdopen(os.open(ack,os.O_NOFOLLOW|os.O_NONBLOCK|os.O_RDONLY),'rb') as f:
+                confirmed=f.read(33)
+        except OSError:
+            continue
+        if state in ("success","failure","error") and confirmed==state.encode():
+            file.unlink()
+    for path in (STATE/"pulls").glob("*"):
+        if path.suffix in (".log",".json") and path.stat().st_mtime<cutoff:
+            path.unlink()
+
+
+def check(project,force,pr=None,expected=None):
     config=CONFIG/(project+'.json')
     receipt=STATE/(project+'.json')
     logfile=STATE/(project+'.log')
+    if pr is not None:
+        receipt=STATE/"pulls"/(project+"-"+str(pr)+".json")
+        logfile=receipt.with_suffix(".log")
     previous=read(receipt)
     record={'checked':now(),'result':'FAIL','sha':None}
     try:
         cfg=validate(read(config))
-        ref='refs/heads/'+cfg['branch']
+        ref=f"refs/pull/{pr}/head" if pr else 'refs/heads/'+cfg['branch']
         url='https://github.com/'+owner()+'/'+project+'.git'
         rev=run_box('poll','git ls-remote --exit-code "$1" "$2"',(url,ref),timeout=35)
         sha,remote_ref=rev.strip().split()
-        if not re.fullmatch('[0-9a-f]{40}',sha) or remote_ref!=ref:
+        if not re.fullmatch('[0-9a-f]{40}',sha) or remote_ref!=ref or (pr and sha!=expected):
             raise RuntimeError('Invalid remote response')
         key=hashlib.sha256((url+sha+IMAGE+TEST+json.dumps(cfg,sort_keys=True)).encode()).hexdigest()
         record.update(sha=sha,key=key,branch=cfg['branch'],image=IMAGE)
+        if pr:
+            record["policy"]=hashlib.sha256((IMAGE+TEST+json.dumps(cfg,sort_keys=True)).encode()).hexdigest()
         if not force and previous.get('result')=='PASS' and previous.get('key')==key:
             previous.update(checked=now(),action='skip')
             save(receipt,previous)
@@ -151,6 +311,7 @@ def check(project,force):
         record.update(result='PASS',action='test',tested=now())
         save(receipt,record)
         emit(project,sha,'success')
+        record_run(project,record,pr)
         print('PASS',project,sha,flush=True)
         return True
     except Exception as e:
@@ -161,6 +322,7 @@ def check(project,force):
         record.update(error=error.splitlines()[0][:160] if error else 'Error',action='failed')
         save(receipt,record)
         emit(project,record.get('sha'),'failure' if error.startswith('test exit ') else 'error')
+        record_run(project,record,pr)
         print('FAIL',project,record['error'],flush=True)
         return False
 
@@ -172,6 +334,10 @@ def main():
     commands=p.add_subparsers(dest='command',required=True)
     add=commands.add_parser('add',help='Register a public repository')
     add.add_argument('project',type=check_name)
+    add.add_argument('--config',type=Path,help='Import a trusted .hatcher-ci.yml once')
+    page=commands.add_parser('dashboard')
+    page.add_argument('--output',type=Path,default=STATE/'dashboard')
+    page.add_argument('projects',type=check_name,nargs='*')
     add.add_argument('--branch',default='main')
     add.add_argument('--test',default='npm test')
     run=commands.add_parser('run',help='Check one project or all registered projects')
@@ -188,6 +354,11 @@ def main():
         print((STATE/(args.project+'.log')).read_text(),end='')
         return
     projects=sorted(check_name(x.stem) for x in CONFIG.glob('*.json'))
+    if args.command=='dashboard':
+        if set(args.projects)-set(projects):
+            sys.exit('Unknown project')
+        dashboard(args.output,args.projects or projects)
+        return
     if args.command=='status':
         for name in projects:
             r=read(STATE/(name+'.json'))
@@ -203,12 +374,21 @@ def main():
         path=CONFIG/(args.project+'.json')
         if path.exists():
             sys.exit('Already registered. Edit '+str(path)+' to change it.')
-        save(path,validate({'branch':args.branch,'test':args.test}))
+        save(path,load_config(args.config) if args.config else validate({'branch':args.branch,'test':args.test}))
         print('Added',args.project,'for the next check')
         return
     if args.project and args.project not in projects:
         sys.exit('Unknown project')
-    results=[check(name,args.force) for name in ([args.project] if args.project else projects)]
+    results=[]
+    for name in ([args.project] if args.project else projects):
+        results.append(check(name,args.force))
+        try:
+            results.append(check_pulls(name,validate(read(CONFIG/(name+'.json'))),args.force))
+        except Exception as exc:
+            print("PR polling unavailable",name,type(exc).__name__,flush=True)
+            results.append(False)
+    dashboard(STATE/'dashboard',projects)
+    prune()
     if not all(results):
         sys.exit(1)
 

@@ -8,7 +8,27 @@ GitHub branch  →  poll and fetch  →  offline test container  →  local resu
                                                        GitHub commit status
 ```
 
-No GitHub Actions runner, inbound webhook, database or GitHub credential is needed for local results. This project targets trusted main branches and small offline test suites. It does not deploy software or execute pull requests from forks.
+No GitHub Actions runner, inbound webhook, database or GitHub credential is needed for local results. Branch testing is the default. PR polling is opt-in. The worker never deploys software.
+
+[![Hatcher CI Linux status](https://hatcher.host/opensource/ci/hatcher-ci.svg)](https://hatcher.host/opensource/ci/)
+
+![The live dashboard with branch checks and individual run history](demo.gif)
+
+## New in 0.2.0
+
+Review the example [.hatcher-ci.yml](.hatcher-ci.yml) before importing it. Use a trusted operator copy, separate from any PR checkout. Import once with **sudo hatcher-ci add PROJECT --config /trusted/.hatcher-ci.yml**. The importer accepts a flat branch, test and pull_requests mapping with plain or JSON-quoted strings. Use full-line comments. Nested YAML, anchors and multiline values are unsupported. Subsequent edits belong in /etc/hatcher-ci/projects/PROJECT.json.
+
+* **off** checks the configured branch only.
+* **reviewed** also checks same-repository PRs. For a fork, review the exact head and put its full lowercase SHA in /etc/hatcher-ci/projects/PROJECT-pr-N.approved on the worker. A new push requires another review. The workflow tests the head, not a synthetic merge.
+* **all** automatically includes forks. Use only on a dedicated, disposable worker suitable for untrusted code. Docker containers share the host kernel. Keep this mode off shared production hosts.
+
+Polling samples the first 50 recently updated open PRs targeting the configured branch every 20 minutes, with up to three uncached attempts per project in each poll. Public API limits may delay checks. The command comes from operator configuration. Tests run without network access, mounts or credentials.
+
+The static dashboard and per-project SVG badges are generated under /var/lib/hatcher-ci/dashboard. To publish a subset, create a separate empty directory and run **sudo hatcher-ci dashboard --output /var/www/ci PROJECT OTHER** after each check. Serve only that directory. Badges describe the latest branch attempt. The dashboard keeps 500 attempts across the worker. Run history excludes commands and log output. Never serve the state directory.
+
+### Optional Telegram alerts
+
+Create a private bot and choose a chat. Store its token and numeric chat ID in separate root-only files /etc/hatcher-ci/telegram-token and /etc/hatcher-ci/telegram-chat. Enable **hatcher-ci-notify.timer** with systemctl only after authorizing delivery. The optional service sends the project name, short SHA and failure type to Telegram. On first enable it considers existing failure records too. Success resets duplicate suppression. Disable the timer to stop alerts. No credentials enter test containers.
 
 ## Try it
 
@@ -51,7 +71,7 @@ The first command creates an empty file for initial setup. For rotation edit the
 ## Operations and boundaries
 
 - A networked container fetches a shallow Git repository. The test container checks out the pinned SHA without networking, host mounts or a Docker socket. It runs under UID 65534 with a read-only root filesystem, a 256 MiB temporary directory, 768 MiB RAM, one CPU and 96 tasks. The test timeout is five minutes. The Git archive must be under 96 MiB. Containers share the worker kernel. Keep this worker separate from sensitive workloads.
-- Branch polling can skip intermediate commits. Successful revisions are cached by repository, commit, configuration, test script and image. A failed command is retried at the next poll. The latest 64 KiB of output per project stays under /var/lib/hatcher-ci. Outbox and confirmation files accumulate by commit. Monitor disk use and retain unconfirmed results.
+- Branch polling can skip intermediate commits. Successful revisions are cached by repository, commit, configuration, test script and image. A failed command is retried at the next poll. The latest 64 KiB of output per project stays under /var/lib/hatcher-ci. Confirmed final outbox records and stale PR receipts expire after 30 days. Pending and unconfirmed deliveries are retained. The publisher removes old orphaned confirmations.
 - Edit /etc/hatcher-ci/projects/PROJECT.json to change a command or branch. Rename a file to end in .disabled to pause one project. To stop scheduling use `sudo systemctl disable --now hatcher-ci.timer hatcher-ci-status.path hatcher-ci-status.timer`. Let any running check finish. This preserves project files and history.
 - Use `python3 -B -m unittest discover -s tests` for offline tests from the checkout. These tests simulate GitHub and Docker. Use `sudo hatcher-ci probe` and a run on a trusted public repository to test the actual worker. Review and update the pinned image as part of worker maintenance.
 

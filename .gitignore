@@ -3,3 +3,6 @@ __pycache__/
 .env*
 github-token
 *.log
+telegram-token
+telegram-chat
+*.approved
